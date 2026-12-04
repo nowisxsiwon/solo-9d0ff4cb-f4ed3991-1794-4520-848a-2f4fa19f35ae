@@ -213,6 +213,14 @@ class Session:
         self.unreadable_log: List[UnreadableRecord] = []
         self.sample_log: List[SampleRecord] = []
 
+        # 换盘（磁盘目录切换）相关状态：
+        # swap_gate 串行化同一会话的换盘核对（独立于训练步锁，核对期间训练步可继续）；
+        # active_steps 记录正在执行的训练步数量，供换盘 wait 模式判断在途步；
+        # swap_history 记录每次成功换盘（已提交步的旧路径保留在 history/sample_log 中）。
+        self.swap_gate = threading.Lock()
+        self.active_steps: int = 0
+        self.swap_history: List[Dict[str, Any]] = []
+
         self.fault: Optional[Dict[str, Any]] = self._fault_to_dict(fault)
         self.last_error: Optional[Dict[str, Any]] = None
 
@@ -279,6 +287,8 @@ class Session:
             "manifests": self.manifests,
             "fault": self.fault_view(),
             "last_error": self.last_error,
+            "active_steps": self.active_steps,
+            "swap_history": list(self.swap_history),
             "unreadable": [u.to_dict() for u in self.unreadable_log],
             "history": [h.to_dict() for h in self.history] if include_history else [],
         }
@@ -485,6 +495,8 @@ def execute_step(session: Session) -> StepRecord:
 
         attempt = session.step + 1
         session.status = "running"
+        # 标记有一个训练步在途：换盘 wait 模式据此等待步与步之间的切换窗口
+        session.active_steps += 1
         w0 = session.weights.copy()  # 两边共同的步前权重快照
         cursors_before = list(session.cursor)
 
@@ -515,6 +527,7 @@ def execute_step(session: Session) -> StepRecord:
                 },
                 "retry": f"POST /sessions/{session.id}/steps 重试第 {attempt} 步原批次",
             }
+            session.active_steps -= 1
             raise
 
         # —— 两边都成功：汇总并提交 ——
@@ -550,6 +563,7 @@ def execute_step(session: Session) -> StepRecord:
         )
         session.status = "ready" if remaining else "completed"
         session.last_error = None
+        session.active_steps -= 1
 
         record = StepRecord(
             step=attempt,

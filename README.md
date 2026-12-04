@@ -5,6 +5,10 @@
 为特征，**并行训练同一个模型**。读不出来的图会把**文件名与原因**返回，同批其余照片继续训练；
 任一步任一工位中断时，权重与两边取样位置都停在步前，可原样重试该步。
 
+**训练中换盘**：照片复制到新盘后，可对正在训练的会话发起换盘请求，按相对路径对两个工位
+**尚未取样**的照片逐字节核对；核对期间训练步仍可提交，切换只发生在步与步之间、两个工位
+一起换目录；核对不通过时报出相对路径并保留旧盘；换盘成功后旧盘卸下也能从当前进度续训。
+
 ---
 
 ## 1. 需求 → 实现对照
@@ -20,7 +24,13 @@
 | 两批都没有有效样本就只推进取样位置 | `total_valid == 0` 时权重不变、梯度为 null，两边游标仍推进到本窗口末尾，步报告 `skipped_update=true` |
 | 读不出的图返回文件名，其余继续 | 单图读取异常被工位捕获，写入 `unreadable[{station,path,filename,reason,...}]`，同窗口继续；会话级累计 + 每步明细 |
 | 任一工位中断，权重和两边位置停在步前，可重试原步 | 步的所有状态变更只在两工位都成功后于唯一提交点发生；`StationInterrupted` 抛出时不提交，返回 `409` + 步前状态；一次性故障自动解除，再次 `POST /sessions/{id}/steps` 重试同一 `attempt`、同一窗口 |
-| Docker Compose 启动，从 /docs 试跑内置坏图和中断样例 | `Dockerfile` + `docker-compose.yml`；`POST /demo/bad-images`、`POST /demo/interrupt-retry` 一键编排；`http://localhost:8000/docs` |
+| 训练中换盘：提交当前目录与新目录，按相对路径逐字节核对两工位未取样照片 | `POST /sessions/{id}/disk-swap`，body `{current_dir, new_dir, on_inflight, wait_timeout}`；只核对游标之后的条目，SHA-256 + 字节数逐字节比对（`app/disk_swap.py`） |
+| 核对期间同一会话仍可提交训练步 | 核对在会话锁外进行（仅持有独立的换盘闸门 `swap_gate`），训练步与核对可并发；切换判定与路径改写在会话锁内、于步与步之间完成 |
+| 待取照片缺失/读取失败/内容不同 → 报路径并保留旧目录 | 返回 `409 disk_swap_rejected`，`swap_report.mismatches_remaining` 逐条给出相对路径、问题类型（`missing/not_a_file/unreadable/content_differs/old_missing/old_unreadable`）与两边字节数/哈希；不修改任何条目路径 |
+| 问题照片全在当前训练步窗口 | `on_inflight="reject"`（默认）直接退回，可等该步结束后用剩余照片重新发起；`on_inflight="wait"` 等在途训练步结束后按剩余照片再判断，问题被消耗完即成功切换 |
+| 两个工位一起换目录，已提交步保留当时路径 | 换盘一次性改写两个工位所有**仍待取**条目的绝对路径；`history`/`sample_log` 中已提交步的旧盘绝对路径原样保留，并在 `swap_history` 留痕 |
+| 换盘成功后旧盘卸下也能从当前进度续训 | 后续步只访问新盘路径；实测删除旧盘目录后继续 `POST /steps` 正常提交、权重继续更新 |
+| Docker Compose 启动，从 /docs 试跑内置坏图、中断与换盘样例 | `Dockerfile` + `docker-compose.yml`；`POST /demo/bad-images`、`POST /demo/interrupt-retry`、`POST /demo/disk-swap` 一键编排；`http://localhost:8000/docs` |
 | 查看权重与各步有效样本数 | 每个步报告含 `weights_before/after`、`gradient_averaged_by_total_valid`、`total_valid`、`station_valid_counts`；`GET /sessions/{id}` 含完整历史 |
 
 ## 2. 快速开始（Docker Compose，推荐）
@@ -102,6 +112,50 @@ DATA_PREFIX=/data bash scripts/curl_walkthrough.sh
 DATA_PREFIX=$PWD/data BASE_URL=http://127.0.0.1:8000 bash scripts/curl_walkthrough.sh
 ```
 
+### 3.4 训练中换盘（一键）
+
+`POST /demo/disk-swap` → Execute（无需请求体）。服务端在独立临时目录里准备**旧盘/新盘
+两套等价照片树**（新盘为逐字节复制），创建训练会话并完整演练 6 个阶段，`verification`
+中每个布尔项为 `true` 才算通过：
+
+1. `1_swap_success_with_concurrent_step`：先提交一步后发起换盘，核对进行到一半时**并发插入
+   一个训练步**；换盘仍成功，被消耗条目计入 `consumed_by_steps_during_verify`，已提交步历史
+   保留旧盘路径，剩余待取条目改写为新盘路径；
+2. `2_resume_after_old_disk_unmounted`：**删除旧盘目录模拟卸盘**，继续提交训练步，全部从
+   新盘读取、权重继续更新；
+3. `3_station_interrupt_during_verify_then_retry`：核对期间对工位 B 注入一次性中断（409 回滚
+   到步前），重试原步成功后 `wait` 模式换盘成功；
+4. `4_missing_on_new_disk_rejected`：新盘删掉两张待取照片 → `409`，报出两张照片的相对路径，
+   旧盘条目路径完全不变；
+5. `5_content_differs_rejected`：新盘一张照片追加字节 → 报 `content_differs`（含两边字节数与
+   SHA-256 前缀）并保留旧盘；
+6. `6_issues_only_in_current_step_window`：问题照片只落在当前训练步窗口时，`reject` 直接退回；
+   提交该步把问题照片消耗后，`wait` 按剩余照片再判断并成功切换。
+
+### 3.5 对自己的会话手工换盘
+
+1. 把封口照片按**相同相对布局**复制到新盘，例如旧盘
+   `/data/photos/run12/station_a/a_001.png` 复制为
+   `/data/new_disk/run12/station_a/a_001.png`；
+2. 正常 `POST /sessions` 创建会话并训练若干步；
+3. `POST /sessions/{id}/disk-swap`，body：
+
+```json
+{
+  "current_dir": "/data/photos/run12",
+  "new_dir": "/data/new_disk/run12",
+  "on_inflight": "reject",
+  "wait_timeout": 600.0
+}
+```
+
+4. 成功响应（200）关注 `items.byte_checked / byte_verified_equal / paths_rewritten` 与
+   `swap_history`；失败响应（409）看 `detail.swap_report.mismatches_remaining` 中的
+   `relative_path / issue / detail`，此时旧目录保持不变，可修复新盘后重试同一个接口。
+
+> `current_dir` 必须是两份清单**当前待取条目**所在的目录（二次换盘时传上一次的新目录）；
+> 已取样的历史条目不要求仍在该目录下，因此旧盘卸下后查看历史也不会报错。
+
 ## 4. API 一览
 
 | 方法 | 路径 | 说明 |
@@ -120,6 +174,8 @@ DATA_PREFIX=$PWD/data BASE_URL=http://127.0.0.1:8000 bash scripts/curl_walkthrou
 | POST | `/sessions/{id}/faults` | 武装指定工位/尝试的故障 |
 | DELETE | `/sessions/{id}/faults` | 清除故障 |
 | POST | `/sessions/{id}/interrupt` | 便捷武装下一步中断 |
+| POST | `/sessions/{id}/disk-swap` | 训练中换盘：逐字节核对未取样照片后两工位一起切目录（409=保留旧盘） |
+| POST | `/demo/disk-swap` | 一键试跑换盘（成功/并发步/中断/缺失/内容不同/在途步窗口） |
 
 ### 清单格式
 
@@ -170,14 +226,19 @@ python3 scripts/self_test.py
 docker compose exec api python scripts/self_test.py
 ```
 
-`scripts/self_test.py` 共 56 项检查，覆盖：
+`scripts/self_test.py` 共 88 项检查，覆盖：
 
 - 坏图场景：各步有效样本数 `[8,4,0,8]`、12 个坏文件名全覆盖、坏图原因非空、
   零有效步 `skipped_update` 且权重不变、全坏窗口后继续训练、最终回代准确率 ≥ 0.9；
 - 中断场景：异常抛出、回滚后步数/权重/游标一致、重试使用同一权重与同一窗口、最终完成；
 - 引擎级：一次性故障消耗后重试成功、`fire_once=false` 持久故障可重复中断且状态始终步前；
+- 换盘（引擎级 23 项）：逐字节核对成功后待取路径切新盘/历史保留旧路径、旧盘卸下后续训、
+  核对期间并发训练步与工位中断（409 回滚+重试）、新盘缺失报 `missing` 相对路径、内容不同报
+  `content_differs`、拒绝后旧路径不变、`reject/wait` 两种在途步窗口策略、目录与并发闸门
+  （`DiskSwapBusy`）校验、已完成会话的幂等换盘；
 - HTTP（FastAPI TestClient 走完整 ASGI）：`/health`、`/docs` HTML、OpenAPI 路径与示例、
-  两个 demo 端点、创建/步/409/重试/run、`/interrupt`、422/404 校验、`station_a/station_b` 别名。
+  三个 demo 端点、创建/步/409/重试/run、`/interrupt`、422/404/400 校验、`station_a/station_b`
+  别名、`/disk-swap` 的 200/400/404/409 全部分支。
 
 自测默认使用独立临时目录生成样例，不污染仓库 `data/`。
 
@@ -197,14 +258,15 @@ docker compose exec api python scripts/self_test.py
 ```
 .
 ├── app/
-│   ├── main.py        # FastAPI 路由、OpenAPI 示例、409 中断响应
-│   ├── schemas.py     # 请求模型与标签校验
+│   ├── main.py        # FastAPI 路由、OpenAPI 示例、409 中断/换盘响应
+│   ├── schemas.py     # 请求模型与标签校验（含 DiskSwapRequest）
 │   ├── labels.py      # 标签归一化
 │   ├── imaging.py     # PNG 读取 + 灰度均值/方差 + 不可读异常
 │   ├── model.py       # 逻辑回归、特征变换、梯度/BCE
-│   ├── engine.py      # 会话、双工位并行步、原子提交、中断回滚、评估
-│   ├── samples.py     # 确定性内置样例生成与场景清单
-│   ├── demo.py        # 两个 /docs 一键场景编排与核对报告
+│   ├── engine.py      # 会话、双工位并行步、原子提交、中断回滚、在途步计数、评估
+│   ├── disk_swap.py   # 换盘：相对路径快照、锁外逐字节核对、步间判定与两工位切换
+│   ├── samples.py     # 确定性内置样例生成、场景清单、照片树复制
+│   ├── demo.py        # /docs 一键场景编排与核对报告（坏图/中断/换盘）
 │   └── config.py      # 环境变量配置
 ├── scripts/
 │   ├── prepare_samples.py   # 生成内置样例（Docker 构建/入口也会调用）
@@ -221,20 +283,25 @@ docker compose exec api python scripts/self_test.py
 
 ## 9. 已验证 / 未覆盖（边界）
 
-**已在本环境实际验证**：`scripts/self_test.py` 56 项全部通过；以真实 uvicorn 进程启动后
-用 curl 实测 `/docs`、`/openapi.json`、两个 demo 端点与 `curl_walkthrough.sh` 全流程
-（409 回滚体、重试 200、`/run` 完成）均符合预期。
+**已在本环境实际验证**：`scripts/self_test.py` 88 项全部通过；以真实 uvicorn 进程启动后
+用 curl 实测 `/docs`、`/openapi.json`、三个 demo 端点与 `curl_walkthrough.sh` 全流程
+（409 回滚体、重试 200、`/run` 完成）均符合预期。换盘链路额外做了真实文件系统演练：
+训练两步后换盘 200、历史保留旧盘路径且待取条目指向新盘、`mv` 模拟旧盘卸下后续训成功、
+新盘缺失/内容不同返回 409 并报相对路径、核对进行中插入工位中断后重试且换盘成功。
 
 **本沙箱没有 Docker daemon / docker CLI**，因此未能在此环境实际执行
-`docker compose up --build`；compose 文件按 Compose 规范编写并做了 YAML/配置校验，
-依赖版本与本地实测一致（Python 3.11）。在有 Docker 的环境中执行第 2 节命令即可复现。
+`docker compose up --build`；本次改动没有引入新依赖（仍为 `requirements.txt` 中六个包），
+compose 文件保持 `./data:/data` 绑定挂载，新旧盘目录放在 `./data` 下即可在容器内通过
+`/data/...` 路径访问；compose YAML 已做语法校验。在有 Docker 的环境中执行第 2 节命令即可复现。
 
 **已知边界 / 还可继续做**：
 
 - 会话保存在进程内存，服务重启后训练会话与历史丢失（样例文件在挂载卷中保留）；
-  如需持久化可加 SQLite/Redis 与任务表。
+  如需持久化可加 SQLite/Redis 与任务表，换盘记录 `swap_history` 也应随之落库。
 - 中断是**确定性故障注入**（武装故障/`/interrupt`），用于严格验证回滚重试协议；
   真实进程被 kill 的场景需要配合后台任务与持久化游标（当前步协议本身已保证状态原子性）。
+- 换盘核对是单线程逐文件 SHA-256，超大照片库下耗时随待取文件总字节数线性增长；核对在
+  会话锁外进行、不阻塞训练步，但请求本身是同步 HTTP，超大库可改为后台任务 + 进度查询接口。
 - 模型是 2 特征线性逻辑回归的流程演示，不是真实封口检测精度方案；
   生产可替换为 CNN/视觉模型，但“清单 → 双工位同步步 → 有效样本平均梯度 → 原子步”的
   编排协议可直接复用。

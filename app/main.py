@@ -15,7 +15,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from . import __version__, config
-from .demo import run_bad_images_demo, run_interrupt_retry_demo, scenarios_catalog
+from .demo import (
+    run_bad_images_demo,
+    run_disk_swap_demo,
+    run_interrupt_retry_demo,
+    scenarios_catalog,
+)
+from .disk_swap import DiskSwapBusy, DiskSwapRejected, DiskSwapRequestError, request_disk_swap
 from .engine import (
     SessionCompleted,
     SessionNotFound,
@@ -28,13 +34,20 @@ from .engine import (
     list_sessions,
     run_until_done,
 )
-from .schemas import ArmFaultRequest, InterruptRequest, RunRequest, SessionCreate
+from .schemas import (
+    ArmFaultRequest,
+    DiskSwapRequest,
+    InterruptRequest,
+    RunRequest,
+    SessionCreate,
+)
 
 TAGS = [
     {"name": "系统", "description": "健康检查与元信息"},
-    {"name": "内置样例", "description": "在 /docs 一键试跑坏图处理与工位中断重试"},
+    {"name": "内置样例", "description": "在 /docs 一键试跑坏图处理、工位中断重试与换盘"},
     {"name": "训练会话", "description": "接收两份有序 PNG 清单，逐步执行双工位同步训练"},
     {"name": "中断注入", "description": "手工注入工位中断，验证步前状态保留与原步重试"},
+    {"name": "换盘", "description": "训练中把两工位后续取样目录从旧盘切到新盘（逐字节核对）"},
 ]
 
 app = FastAPI(
@@ -131,6 +144,20 @@ def demo_bad_images() -> Dict[str, Any]:
 )
 def demo_interrupt_retry() -> Dict[str, Any]:
     return run_interrupt_retry_demo()
+
+
+@app.post(
+    "/demo/disk-swap",
+    tags=["内置样例"],
+    summary="一键试跑：训练中换盘（成功切换 + 核对时工位中断 + 失败保留旧盘）",
+    description=(
+        "自动在临时数据目录准备两套等价照片目录（旧盘/新盘），创建训练会话并先提交若干步，"
+        "然后演示：1) 换盘成功后卸下旧盘仍可从当前进度续训；2) 核对期间并发训练步（含工位"
+        "中断重试）仍可提交；3) 新盘照片缺失/内容不同时报出相对路径并保留旧目录。无需请求体。"
+    ),
+)
+def demo_disk_swap() -> Dict[str, Any]:
+    return run_disk_swap_demo()
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +366,80 @@ def interrupt_session(session_id: str, req: InterruptRequest | None = None) -> D
     return {"interrupt_armed": True, "fault": fault,
             "next_hint": f"现在调用 POST /sessions/{session_id}/steps 会在工位 {fault['station']} 中断；"
                          f"返回 409 后再次调用同一接口即可重试原步"}
+
+
+# ---------------------------------------------------------------------------
+# 换盘（磁盘目录切换）
+# ---------------------------------------------------------------------------
+
+
+_SWAP_EXAMPLE = {
+    "换盘（核对通过后两个工位一起切到新盘）": {
+        "summary": "current_dir=旧盘，new_dir=新盘，按相对路径逐字节核对未取样照片",
+        "value": {
+            "current_dir": "/data/samples/interrupt_retry",
+            "new_dir": "/data/new_disk/interrupt_retry",
+            "on_inflight": "reject",
+            "wait_timeout": 600.0,
+        },
+    }
+}
+
+
+@app.post(
+    "/sessions/{session_id}/disk-swap",
+    tags=["换盘"],
+    summary="训练中换盘：逐字节核对两工位未取样照片后切换目录",
+    description=(
+        "把会话后续取样目录从 `current_dir`（旧盘）切到 `new_dir`（新盘）。\n\n"
+        "1. 两份清单照片都在 `current_dir` 下，按**相对路径**在 `new_dir` 找对应文件；\n"
+        "2. 只核对两个工位**尚未取样**的照片，逐字节（SHA-256 + 字节数）比对；\n"
+        "3. 核对在会话锁外进行，**期间同一会话仍可提交训练步**；切换判定与提交在步与步之间；\n"
+        "4. 判定时仍待取照片缺失/读取失败/内容不同 → 报出相对路径并**保留旧目录**（409）；\n"
+        "5. 问题照片全在当前训练步窗口：`reject` 直接退回，或 `wait` 等该步结束后按剩余照片再判断；\n"
+        "6. 已提交步保留当时的绝对路径；换盘成功后旧盘卸下也能从当前进度续训。"
+    ),
+    openapi_extra={"requestBody": {"content": {"application/json": {"examples": _SWAP_EXAMPLE}}}},
+    responses={
+        200: {"description": "换盘成功（或没有待取照片的幂等成功），返回核对与切换明细"},
+        400: {"description": "请求不合法：目录不存在/不是目录/两目录相同/清单路径不在当前目录下"},
+        404: {"description": "会话不存在"},
+        409: {"description": "核对未通过保留旧盘（disk_swap_rejected），或同一会话已有换盘在途（disk_swap_in_progress）"},
+    },
+)
+def swap_session_disk(session_id: str, req: DiskSwapRequest) -> Dict[str, Any]:
+    try:
+        session = get_session(session_id)
+    except SessionNotFound as exc:
+        raise HTTPException(status_code=404, detail={"error": "session_not_found", "session_id": session_id}) from exc
+
+    try:
+        report = request_disk_swap(
+            session,
+            current_dir=req.current_dir,
+            new_dir=req.new_dir,
+            on_inflight=req.on_inflight,
+            wait_timeout=req.wait_timeout,
+        )
+    except DiskSwapRequestError as exc:
+        raise HTTPException(
+            status_code=400, detail={"error": "invalid_swap_request", "message": str(exc)}
+        ) from exc
+    except DiskSwapBusy as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "disk_swap_in_progress", "message": str(exc)}
+        ) from exc
+    except DiskSwapRejected as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "disk_swap_rejected",
+                "message": exc.report.reason,
+                "swap_report": exc.report.to_dict(),
+            },
+        ) from exc
+
+    return report.to_dict()
 
 
 # 统一的 500 兜底，避免异常细节之外的裸连接错误

@@ -98,6 +98,35 @@ class InterruptRequest(BaseModel):
     reason: Optional[str] = Field("通过 /interrupt 接口注入的工位中断")
 
 
+class DiskSwapRequest(BaseModel):
+    """换盘请求：把训练中的会话从当前目录切到新盘目录。
+
+    两份清单中的照片都位于 ``current_dir`` 之下；服务端按相对当前目录的
+    相对路径，在 ``new_dir`` 中定位对应照片，对两个工位**尚未取样**的条目
+    逐字节核对。核对期间训练步可正常提交，切换只在步与步之间发生。
+    """
+
+    current_dir: str = Field(
+        ..., min_length=1,
+        description="旧盘/当前训练目录（清单照片当前所在的目录，服务进程内可访问的本地路径）",
+    )
+    new_dir: str = Field(
+        ..., min_length=1,
+        description="新盘目录（照片已复制到这里；按相同相对路径布局）",
+    )
+    on_inflight: Literal["reject", "wait"] = Field(
+        "reject",
+        description=(
+            "问题照片全部落在当前训练步窗口时的处理：reject=直接退回（可等该步结束后"
+            "用剩余照片重新发起）；wait=等当前步结束后按剩余照片再判断"
+        ),
+    )
+    wait_timeout: float = Field(
+        600.0, gt=0.0, le=7200.0,
+        description="on_inflight=wait 时，等待在途训练步结束的最长秒数",
+    )
+
+
 class ScenarioOut(BaseModel):
     key: str
     title: str

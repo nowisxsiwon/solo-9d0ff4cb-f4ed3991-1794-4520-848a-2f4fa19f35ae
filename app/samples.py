@@ -275,3 +275,33 @@ def ensure_all_scenarios(data_dir: str | Path) -> List[Dict]:
 
 def list_scenario_meta() -> List[Dict[str, str]]:
     return [SCENARIO_META[key] for key in ("bad_images", "interrupt_retry")]
+
+
+def copy_scenario_tree(data_dir: str | Path, scenario_key: str, dest_root: str | Path) -> dict:
+    """把已落盘的某个场景照片树按相同相对布局完整复制到另一个目录（模拟“复制到新盘”）。
+
+    目标目录 ``dest_root/scenario_key/station_{a,b}/...`` 与源目录结构一致，
+    复制采用逐字节读写（不经任何图像解码），保证正常情况下两边逐字节相同。
+    返回目标根目录与复制文件数。
+    """
+    if scenario_key not in SCENARIO_PLANS:
+        raise KeyError(f"未知内置场景: {scenario_key}")
+    src_root = Path(data_dir) / "samples" / scenario_key
+    dst_root = Path(dest_root) / scenario_key
+    copied = 0
+    for station_key in ("station_a", "station_b"):
+        src_dir = src_root / station_key
+        dst_dir = dst_root / station_key
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for filename, _kind, _label in SCENARIO_PLANS[scenario_key][station_key]:
+            src_file = src_dir / filename
+            dst_file = dst_dir / filename
+            if not src_file.exists():
+                # 源尚未生成时先幂等补齐
+                ensure_scenario(data_dir, scenario_key)
+            with open(src_file, "rb") as fh:
+                payload = fh.read()
+            dst_file.write_bytes(payload)
+            copied += 1
+    return {"scenario": scenario_key, "root": str(dst_root.resolve()), "files_copied": copied}
+
